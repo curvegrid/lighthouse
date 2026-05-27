@@ -575,6 +575,54 @@ mod tests {
         do_test::<E>(None, None, config);
     }
 
+    #[test]
+    fn testnet_dir_applies_chain_spec_preset_overrides() {
+        let temp_dir = TempBuilder::new()
+            .prefix("eth2_testnet_chain_spec_preset_overrides_test")
+            .tempdir()
+            .expect("should create temp dir");
+        let base_dir = temp_dir.path().join("my_testnet");
+
+        let testnet = Eth2NetworkConfig {
+            deposit_contract_deploy_block: 42,
+            boot_enr: None,
+            genesis_state_source: GenesisStateSource::Unknown,
+            genesis_state_bytes: None,
+            config: Config::from_chain_spec::<E>(&ChainSpec::mainnet()),
+            kzg_trusted_setup: get_trusted_setup(),
+        };
+
+        testnet
+            .write_to_file(base_dir.clone(), false)
+            .expect("should write testnet files");
+
+        File::options()
+            .append(true)
+            .open(base_dir.join(BASE_CONFIG_FILE))
+            .expect("should open config file")
+            .write_all(
+                br#"
+BASE_REWARD_FACTOR: 65
+EFFECTIVE_BALANCE_INCREMENT: 2000000000
+MAX_EFFECTIVE_BALANCE: 64000000000
+MAX_EFFECTIVE_BALANCE_ELECTRA: 4096000000000
+MIN_ACTIVATION_BALANCE: 64000000000
+"#,
+            )
+            .expect("should append overrides");
+
+        let decoded = Eth2NetworkConfig::load(base_dir).expect("should load testnet dir");
+        let spec = decoded
+            .chain_spec::<E>()
+            .expect("should apply config to chain spec");
+
+        assert_eq!(spec.base_reward_factor, 65);
+        assert_eq!(spec.effective_balance_increment, 2_000_000_000);
+        assert_eq!(spec.max_effective_balance, 64_000_000_000);
+        assert_eq!(spec.max_effective_balance_electra, 4_096_000_000_000);
+        assert_eq!(spec.min_activation_balance, 64_000_000_000);
+    }
+
     fn do_test<E: EthSpec>(
         boot_enr: Option<Vec<Enr<CombinedKey>>>,
         genesis_state: Option<BeaconState<E>>,

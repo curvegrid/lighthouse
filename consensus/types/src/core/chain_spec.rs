@@ -1907,7 +1907,10 @@ impl IntoIterator for BlobSchedule {
     }
 }
 
-/// Exact implementation of the *config* object from the Ethereum spec (YAML/JSON).
+/// Implementation of a custom-network config file (YAML/JSON).
+///
+/// This contains the Ethereum spec `config` object plus selected preset fields
+/// that Lighthouse stores in `ChainSpec` at runtime.
 ///
 /// Fields relevant to hard forks after Altair should be optional so that we can continue
 /// to parse Altair configs. This default approach turns out to be much simpler than trying to
@@ -1921,6 +1924,22 @@ pub struct Config {
 
     #[serde(default)]
     pub preset_base: String,
+
+    #[serde(default, rename = "BASE_REWARD_FACTOR")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    base_reward_factor_override: Option<MaybeQuoted<u64>>,
+    #[serde(default, rename = "EFFECTIVE_BALANCE_INCREMENT")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    effective_balance_increment_override: Option<MaybeQuoted<u64>>,
+    #[serde(default, rename = "MAX_EFFECTIVE_BALANCE")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_effective_balance_override: Option<MaybeQuoted<u64>>,
+    #[serde(default, rename = "MAX_EFFECTIVE_BALANCE_ELECTRA")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_effective_balance_electra_override: Option<MaybeQuoted<u64>>,
+    #[serde(default, rename = "MIN_ACTIVATION_BALANCE")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    min_activation_balance_override: Option<MaybeQuoted<u64>>,
 
     #[serde(default = "default_terminal_total_difficulty")]
     #[serde(with = "serde_utils::quoted_u256")]
@@ -2574,6 +2593,12 @@ impl Config {
             config_name: spec.config_name.clone(),
             preset_base: E::spec_name().to_string(),
 
+            base_reward_factor_override: None,
+            effective_balance_increment_override: None,
+            max_effective_balance_override: None,
+            max_effective_balance_electra_override: None,
+            min_activation_balance_override: None,
+
             terminal_total_difficulty: spec.terminal_total_difficulty,
             terminal_block_hash: spec.terminal_block_hash,
             terminal_block_hash_activation_epoch: spec.terminal_block_hash_activation_epoch,
@@ -2714,6 +2739,11 @@ impl Config {
         let &Config {
             ref config_name,
             ref preset_base,
+            base_reward_factor_override,
+            effective_balance_increment_override,
+            max_effective_balance_override,
+            max_effective_balance_electra_override,
+            min_activation_balance_override,
             terminal_total_difficulty,
             terminal_block_hash,
             terminal_block_hash_activation_epoch,
@@ -2816,6 +2846,21 @@ impl Config {
 
         let spec = ChainSpec {
             config_name: config_name.clone(),
+            base_reward_factor: base_reward_factor_override
+                .map(|q| q.value)
+                .unwrap_or(chain_spec.base_reward_factor),
+            effective_balance_increment: effective_balance_increment_override
+                .map(|q| q.value)
+                .unwrap_or(chain_spec.effective_balance_increment),
+            max_effective_balance: max_effective_balance_override
+                .map(|q| q.value)
+                .unwrap_or(chain_spec.max_effective_balance),
+            max_effective_balance_electra: max_effective_balance_electra_override
+                .map(|q| q.value)
+                .unwrap_or(chain_spec.max_effective_balance_electra),
+            min_activation_balance: min_activation_balance_override
+                .map(|q| q.value)
+                .unwrap_or(chain_spec.min_activation_balance),
             min_genesis_active_validator_count,
             min_genesis_time,
             genesis_fork_version,
