@@ -25,7 +25,10 @@ use std::path::PathBuf;
 use std::str::FromStr;
 use std::time::Duration;
 use tracing::{info, warn};
-use types::{BeaconState, ChainSpec, Config, EthSpec, EthSpecId, Hash256};
+use types::{
+    BeaconState, ChainSpec, Config, ConfigPresetOverrides, ConfigWithPresetOverrides, EthSpec,
+    EthSpecId, Hash256,
+};
 use url::Url;
 
 pub use eth2_config::GenesisStateSource;
@@ -85,6 +88,7 @@ pub struct Eth2NetworkConfig {
     pub genesis_state_source: GenesisStateSource,
     pub genesis_state_bytes: Option<GenesisStateBytes>,
     pub config: Config,
+    pub preset_overrides: ConfigPresetOverrides,
     pub kzg_trusted_setup: Vec<u8>,
 }
 
@@ -103,6 +107,8 @@ impl Eth2NetworkConfig {
     fn from_hardcoded_net(net: &HardcodedNet) -> Result<Self, String> {
         let config: Config = serde_yaml::from_reader(net.config)
             .map_err(|e| format!("Unable to parse yaml config: {:?}", e))?;
+        let preset_overrides: ConfigPresetOverrides = serde_yaml::from_reader(net.config)
+            .map_err(|e| format!("Unable to parse yaml preset overrides: {:?}", e))?;
         let kzg_trusted_setup = get_trusted_setup();
         Ok(Self {
             deposit_contract_deploy_block: serde_yaml::from_reader(net.deploy_block)
@@ -116,6 +122,7 @@ impl Eth2NetworkConfig {
                 .filter(|bytes| !bytes.is_empty())
                 .map(Into::into),
             config,
+            preset_overrides,
             kzg_trusted_setup,
         })
     }
@@ -192,12 +199,15 @@ impl Eth2NetworkConfig {
 
     /// Construct a consolidated `ChainSpec` from the YAML config.
     pub fn chain_spec<E: EthSpec>(&self) -> Result<ChainSpec, String> {
-        ChainSpec::from_config::<E>(&self.config).ok_or_else(|| {
+        let spec = ChainSpec::from_config::<E>(&self.config).ok_or_else(|| {
             format!(
                 "YAML configuration incompatible with spec constants for {}",
                 E::spec_name()
             )
-        })
+        })?;
+        self.preset_overrides
+            .apply_to_chain_spec::<E>(spec)
+            .map_err(|e| format!("YAML preset overrides incompatible with spec constants: {e}"))
     }
 
     /// Attempts to deserialize `self.beacon_state`, returning an error if it's missing or invalid.
@@ -311,7 +321,10 @@ impl Eth2NetworkConfig {
             write_to_yaml_file!(BOOT_ENR_FILE, boot_enr);
         }
 
-        write_to_yaml_file!(BASE_CONFIG_FILE, &self.config);
+        write_to_yaml_file!(
+            BASE_CONFIG_FILE,
+            &ConfigWithPresetOverrides::new(&self.config, &self.preset_overrides)
+        );
 
         // The genesis state is a special case because it uses SSZ, not YAML.
         if let Some(genesis_state_bytes) = &self.genesis_state_bytes {
@@ -353,6 +366,7 @@ impl Eth2NetworkConfig {
         let deposit_contract_deploy_block = load_from_file!(DEPLOY_BLOCK_FILE);
         let boot_enr = optional_load_from_file!(BOOT_ENR_FILE);
         let config = load_from_file!(BASE_CONFIG_FILE);
+        let preset_overrides = load_from_file!(BASE_CONFIG_FILE);
 
         // The genesis state is a special case because it uses SSZ, not YAML.
         let genesis_file_path = base_dir.join(GENESIS_STATE_FILE);
@@ -384,6 +398,7 @@ impl Eth2NetworkConfig {
             genesis_state_source,
             genesis_state_bytes: genesis_state_bytes.map(Into::into),
             config,
+            preset_overrides,
             kzg_trusted_setup,
         })
     }
@@ -575,6 +590,52 @@ mod tests {
         do_test::<E>(None, None, config);
     }
 
+    #[test]
+    fn custom_preset_overrides_are_loaded_and_written() {
+        let spec = &E::default_spec();
+        let preset_overrides: ConfigPresetOverrides = serde_yaml::from_str(
+            r#"
+BASE_REWARD_FACTOR: 197
+MAX_EFFECTIVE_BALANCE: 10000000000000
+EFFECTIVE_BALANCE_INCREMENT: 10000000000
+MIN_ACTIVATION_BALANCE: 10000000000000
+MAX_EFFECTIVE_BALANCE_ELECTRA: 20000000000000
+"#,
+        )
+        .expect("should parse preset overrides");
+
+        let testnet = Eth2NetworkConfig {
+            deposit_contract_deploy_block: 0,
+            boot_enr: None,
+            genesis_state_source: GenesisStateSource::Unknown,
+            genesis_state_bytes: None,
+            config: Config::from_chain_spec::<E>(spec),
+            preset_overrides,
+            kzg_trusted_setup: get_trusted_setup(),
+        };
+
+        let temp_dir = TempBuilder::new()
+            .prefix("eth2_testnet_overrides")
+            .tempdir()
+            .expect("should create temp dir");
+        let base_dir = temp_dir.path().join("my_testnet");
+
+        testnet
+            .write_to_file(base_dir.clone(), false)
+            .expect("should write to file");
+        let decoded = Eth2NetworkConfig::load(base_dir).expect("should load struct");
+        assert_eq!(testnet, decoded, "should decode as encoded");
+
+        let chain_spec = decoded
+            .chain_spec::<E>()
+            .expect("should create chain spec with overrides");
+        assert_eq!(chain_spec.base_reward_factor, 197);
+        assert_eq!(chain_spec.max_effective_balance, 10_000_000_000_000);
+        assert_eq!(chain_spec.effective_balance_increment, 10_000_000_000);
+        assert_eq!(chain_spec.min_activation_balance, 10_000_000_000_000);
+        assert_eq!(chain_spec.max_effective_balance_electra, 20_000_000_000_000);
+    }
+
     fn do_test<E: EthSpec>(
         boot_enr: Option<Vec<Enr<CombinedKey>>>,
         genesis_state: Option<BeaconState<E>>,
@@ -604,6 +665,7 @@ mod tests {
                 .map(Encode::as_ssz_bytes)
                 .map(Into::into),
             config,
+            preset_overrides: ConfigPresetOverrides::default(),
             kzg_trusted_setup,
         };
 
