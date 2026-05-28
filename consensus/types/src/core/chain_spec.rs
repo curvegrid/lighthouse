@@ -2052,6 +2052,107 @@ pub struct Config {
     contribution_due_bps: u64,
 }
 
+/// Scalar preset values that are safe to override in custom testnet configs.
+///
+/// These values do not affect compile-time `EthSpec` container sizes, but they do
+/// affect reward and balance processing. They live outside `Config` so they do not
+/// conflict with the flattened `ConfigAndPreset` API representation.
+#[derive(Serialize, Deserialize, Debug, PartialEq, Clone, Copy, Default)]
+#[serde(rename_all = "UPPERCASE")]
+pub struct ConfigPresetOverrides {
+    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    base_reward_factor: Option<MaybeQuoted<u64>>,
+    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_effective_balance: Option<MaybeQuoted<u64>>,
+    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    effective_balance_increment: Option<MaybeQuoted<u64>>,
+    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    min_activation_balance: Option<MaybeQuoted<u64>>,
+    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_effective_balance_electra: Option<MaybeQuoted<u64>>,
+}
+
+impl ConfigPresetOverrides {
+    pub fn apply_to_chain_spec<E: EthSpec>(
+        &self,
+        mut spec: ChainSpec,
+    ) -> Result<ChainSpec, String> {
+        if let Some(value) = self.base_reward_factor {
+            spec.base_reward_factor = value.value;
+        }
+        if let Some(value) = self.max_effective_balance {
+            spec.max_effective_balance = value.value;
+        }
+        if let Some(value) = self.effective_balance_increment {
+            spec.effective_balance_increment = value.value;
+        }
+        if let Some(value) = self.min_activation_balance {
+            spec.min_activation_balance = value.value;
+        }
+        if let Some(value) = self.max_effective_balance_electra {
+            spec.max_effective_balance_electra = value.value;
+        }
+
+        validate_preset_overrides(&spec)?;
+        Ok(spec.compute_derived_values::<E>())
+    }
+}
+
+fn validate_preset_overrides(spec: &ChainSpec) -> Result<(), String> {
+    if spec.base_reward_factor == 0 {
+        return Err("BASE_REWARD_FACTOR must be greater than zero".to_string());
+    }
+    if spec.effective_balance_increment == 0 {
+        return Err("EFFECTIVE_BALANCE_INCREMENT must be greater than zero".to_string());
+    }
+    if spec.max_effective_balance % spec.effective_balance_increment != 0 {
+        return Err(
+            "MAX_EFFECTIVE_BALANCE must be a multiple of EFFECTIVE_BALANCE_INCREMENT".to_string(),
+        );
+    }
+    if spec.min_activation_balance % spec.effective_balance_increment != 0 {
+        return Err(
+            "MIN_ACTIVATION_BALANCE must be a multiple of EFFECTIVE_BALANCE_INCREMENT".to_string(),
+        );
+    }
+    if spec.max_effective_balance_electra % spec.effective_balance_increment != 0 {
+        return Err(
+            "MAX_EFFECTIVE_BALANCE_ELECTRA must be a multiple of EFFECTIVE_BALANCE_INCREMENT"
+                .to_string(),
+        );
+    }
+    if spec.min_activation_balance > spec.max_effective_balance_electra {
+        return Err(
+            "MIN_ACTIVATION_BALANCE must not exceed MAX_EFFECTIVE_BALANCE_ELECTRA".to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// Serializes a `Config` and custom preset overrides into the single-file
+/// `config.yaml` format accepted by Ethereum consensus testnets.
+#[derive(Serialize)]
+pub struct ConfigWithPresetOverrides<'a> {
+    #[serde(flatten)]
+    config: &'a Config,
+    #[serde(flatten)]
+    preset_overrides: &'a ConfigPresetOverrides,
+}
+
+impl<'a> ConfigWithPresetOverrides<'a> {
+    pub fn new(config: &'a Config, preset_overrides: &'a ConfigPresetOverrides) -> Self {
+        Self {
+            config,
+            preset_overrides,
+        }
+    }
+}
+
 fn default_bellatrix_fork_version() -> [u8; 4] {
     // This value shouldn't be used.
     [0xff, 0xff, 0xff, 0xff]
@@ -2878,6 +2979,51 @@ mod yaml_tests {
             .expect("error while opening the file");
         let from: Config = serde_yaml::from_reader(reader).expect("error while deserializing");
         assert_eq!(from, yamlconfig);
+    }
+
+    #[test]
+    fn custom_config_applies_scalar_preset_overrides() {
+        let mut spec_contents = serde_yaml::to_string(&Config::from_chain_spec::<MainnetEthSpec>(
+            &ChainSpec::mainnet(),
+        ))
+        .expect("should serialize mainnet config");
+        spec_contents.push_str(
+            r#"
+BASE_REWARD_FACTOR: 197
+MAX_EFFECTIVE_BALANCE: 10000000000000
+EFFECTIVE_BALANCE_INCREMENT: 10000000000
+MIN_ACTIVATION_BALANCE: 10000000000000
+MAX_EFFECTIVE_BALANCE_ELECTRA: 20000000000000
+"#,
+        );
+
+        let config: Config =
+            serde_yaml::from_str(&spec_contents).expect("error while deserializing");
+        let preset_overrides: ConfigPresetOverrides =
+            serde_yaml::from_str(&spec_contents).expect("error while deserializing");
+        let spec =
+            ChainSpec::from_config::<MainnetEthSpec>(&config).expect("error while creating spec");
+        let spec = preset_overrides
+            .apply_to_chain_spec::<MainnetEthSpec>(spec)
+            .expect("error while applying preset overrides");
+
+        assert_eq!(spec.base_reward_factor, 197);
+        assert_eq!(spec.max_effective_balance, 10_000_000_000_000);
+        assert_eq!(spec.effective_balance_increment, 10_000_000_000);
+        assert_eq!(spec.min_activation_balance, 10_000_000_000_000);
+        assert_eq!(spec.max_effective_balance_electra, 20_000_000_000_000);
+    }
+
+    #[test]
+    fn scalar_preset_overrides_reject_invalid_balances() {
+        let preset_overrides: ConfigPresetOverrides =
+            serde_yaml::from_str("EFFECTIVE_BALANCE_INCREMENT: 0")
+                .expect("error while deserializing");
+        let err = preset_overrides
+            .apply_to_chain_spec::<MainnetEthSpec>(ChainSpec::mainnet())
+            .expect_err("should reject invalid preset overrides");
+
+        assert!(err.contains("EFFECTIVE_BALANCE_INCREMENT"));
     }
 
     #[test]
